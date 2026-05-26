@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Upstream ref (branch/tag/sha); default master'
+        description: 'Upstream ref (branch/tag/sha); default main'
         required: false
-        default: 'master'
+        default: 'main'
 
 permissions:
   contents: write
@@ -16,7 +16,7 @@ permissions:
 jobs:
   mirror:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout mirror repo
         uses: actions/checkout@v4
@@ -26,15 +26,38 @@ jobs:
         with:
           go-version: '1.22'
 
-      - name: Clone webtunnel upstream
+      - name: Fetch webtunnel upstream
         id: clone
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          REF="${{ github.event.inputs.ref || 'master' }}"
-          git clone --depth 1 -b "$REF" \
-            https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel.git webtunnel-src
+          REF="${{ github.event.inputs.ref || 'main' }}"
+          UPSTREAM="https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel.git"
+          mkdir -p webtunnel-src
+          ok=0
+          for i in 1 2 3; do
+            if git clone --depth 1 -b "$REF" "$UPSTREAM" webtunnel-src; then
+              ok=1
+              break
+            fi
+            echo "gitlab clone attempt $i failed, retry in 15s..."
+            rm -rf webtunnel-src
+            mkdir -p webtunnel-src
+            sleep 15
+          done
+          if [[ "$ok" != "1" ]]; then
+            echo "gitlab unreachable from GitHub — bootstrap from previous mirror release"
+            if gh release download latest --repo "${{ github.repository }}" -p 'webtunnel-src.tar.gz' -D /tmp 2>/dev/null; then
+              tar -xzf /tmp/webtunnel-src.tar.gz -C /tmp
+              mv /tmp/webtunnel-src ./
+            else
+              echo "No previous tarball — run scripts/mirror-webtunnel-publish.sh from RU VPS once" >&2
+              exit 1
+            fi
+          fi
           cd webtunnel-src
-          SHA="$(git rev-parse --short HEAD)"
+          SHA="$(git rev-parse --short HEAD 2>/dev/null || echo bootstrap)"
           DATE="$(date -u +%Y%m%d)"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "date=$DATE" >> "$GITHUB_OUTPUT"
@@ -43,18 +66,17 @@ jobs:
       - name: Build webtunnel-client (linux-amd64)
         run: |
           set -euo pipefail
-          cd webtunnel-src/client
+          cd webtunnel-src
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client .
-          ls -la /tmp/webtunnel-client
-          /tmp/webtunnel-client -version 2>&1 | head -3 || true
+            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client-linux-amd64 ./main/client
+          ls -la /tmp/webtunnel-client-linux-amd64
 
       - name: Build webtunnel-client (linux-arm64)
         run: |
           set -euo pipefail
-          cd webtunnel-src/client
+          cd webtunnel-src
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client-arm64 .
+            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client-linux-arm64 ./main/client
 
       - name: Package sources tarball
         run: |
@@ -65,11 +87,9 @@ jobs:
         run: |
           set -euo pipefail
           cd /tmp
-          sha256sum webtunnel-client       > webtunnel-client-linux-amd64.sha256
-          sha256sum webtunnel-client-arm64 > webtunnel-client-linux-arm64.sha256
-          sha256sum webtunnel-src.tar.gz   > webtunnel-src.tar.gz.sha256
-          mv webtunnel-client webtunnel-client-linux-amd64
-          mv webtunnel-client-arm64 webtunnel-client-linux-arm64
+          sha256sum webtunnel-client-linux-amd64 > webtunnel-client-linux-amd64.sha256
+          sha256sum webtunnel-client-linux-arm64 > webtunnel-client-linux-arm64.sha256
+          sha256sum webtunnel-src.tar.gz > webtunnel-src.tar.gz.sha256
 
       - name: Skip if same upstream sha already mirrored
         id: check
@@ -91,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ steps.clone.outputs.tag }}"
-          NOTES="Mirror of gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel@${{ steps.clone.outputs.sha }}"
+          NOTES="Mirror of gitlab webtunnel @${{ steps.clone.outputs.sha }} (main/client). For Olc-cost-l Tor bridges."
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
             --title "$TAG" \
@@ -103,14 +123,13 @@ jobs:
             /tmp/webtunnel-src.tar.gz \
             /tmp/webtunnel-src.tar.gz.sha256
 
-          # Move/refresh 'latest' tag → same assets
           if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release delete latest --repo "${{ github.repository }}" --yes --cleanup-tag || true
           fi
           gh release create latest \
             --repo "${{ github.repository }}" \
             --title "latest (alias for $TAG)" \
-            --notes "Alias for $TAG. Stable URL for RU VPS bootstraps." \
+            --notes "Alias for $TAG. Stable URL for RU VPS: .../releases/latest/download/webtunnel-client-linux-amd64" \
             /tmp/webtunnel-client-linux-amd64 \
             /tmp/webtunnel-client-linux-amd64.sha256 \
             /tmp/webtunnel-client-linux-arm64 \
