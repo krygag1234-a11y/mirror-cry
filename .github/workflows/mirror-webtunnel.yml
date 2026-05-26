@@ -1,0 +1,123 @@
+name: Mirror webtunnel
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'  # Mondays 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Upstream ref (branch/tag/sha); default master'
+        required: false
+        default: 'master'
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout mirror repo
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Clone webtunnel upstream
+        id: clone
+        run: |
+          set -euo pipefail
+          REF="${{ github.event.inputs.ref || 'master' }}"
+          git clone --depth 1 -b "$REF" \
+            https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel.git webtunnel-src
+          cd webtunnel-src
+          SHA="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y%m%d)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "tag=webtunnel-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build webtunnel-client (linux-amd64)
+        run: |
+          set -euo pipefail
+          cd webtunnel-src/client
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client .
+          ls -la /tmp/webtunnel-client
+          /tmp/webtunnel-client -version 2>&1 | head -3 || true
+
+      - name: Build webtunnel-client (linux-arm64)
+        run: |
+          set -euo pipefail
+          cd webtunnel-src/client
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+            go build -trimpath -ldflags='-s -w' -o /tmp/webtunnel-client-arm64 .
+
+      - name: Package sources tarball
+        run: |
+          set -euo pipefail
+          tar --exclude='.git' -czf /tmp/webtunnel-src.tar.gz -C webtunnel-src .
+
+      - name: Compute hashes
+        run: |
+          set -euo pipefail
+          cd /tmp
+          sha256sum webtunnel-client       > webtunnel-client-linux-amd64.sha256
+          sha256sum webtunnel-client-arm64 > webtunnel-client-linux-arm64.sha256
+          sha256sum webtunnel-src.tar.gz   > webtunnel-src.tar.gz.sha256
+          mv webtunnel-client webtunnel-client-linux-amd64
+          mv webtunnel-client-arm64 webtunnel-client-linux-arm64
+
+      - name: Skip if same upstream sha already mirrored
+        id: check
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.clone.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "already_mirrored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_mirrored=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release (tag + latest)
+        if: steps.check.outputs.already_mirrored != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.clone.outputs.tag }}"
+          NOTES="Mirror of gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/webtunnel@${{ steps.clone.outputs.sha }}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes "$NOTES" \
+            /tmp/webtunnel-client-linux-amd64 \
+            /tmp/webtunnel-client-linux-amd64.sha256 \
+            /tmp/webtunnel-client-linux-arm64 \
+            /tmp/webtunnel-client-linux-arm64.sha256 \
+            /tmp/webtunnel-src.tar.gz \
+            /tmp/webtunnel-src.tar.gz.sha256
+
+          # Move/refresh 'latest' tag → same assets
+          if gh release view latest --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release delete latest --repo "${{ github.repository }}" --yes --cleanup-tag || true
+          fi
+          gh release create latest \
+            --repo "${{ github.repository }}" \
+            --title "latest (alias for $TAG)" \
+            --notes "Alias for $TAG. Stable URL for RU VPS bootstraps." \
+            /tmp/webtunnel-client-linux-amd64 \
+            /tmp/webtunnel-client-linux-amd64.sha256 \
+            /tmp/webtunnel-client-linux-arm64 \
+            /tmp/webtunnel-client-linux-arm64.sha256 \
+            /tmp/webtunnel-src.tar.gz \
+            /tmp/webtunnel-src.tar.gz.sha256
+
+      - name: No-op note
+        if: steps.check.outputs.already_mirrored == 'true'
+        run: echo "No upstream change — mirror up to date."
